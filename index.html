@@ -924,7 +924,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '17';
+const BUILD = '18';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -1675,18 +1675,20 @@ function weekendsInMonth(y,m){
 // Nobody stands two watches inside this many days of each other — counted on
 // the dates themselves, so a watch on the 1st puts the next no earlier than the 7th.
 const MIN_GAP = 6;
-function jitter(id,k){
-  let s=0; const str=id+'|'+k;
-  for(let i=0;i<str.length;i++) s=(s*31+str.charCodeAt(i))%9973;
-  return s/9973;
-}
 
 function generate(year,month){
   const monthStart=new Date(year,month,1);
   const monthEnd=new Date(year,month+1,0);
   const dates=[];
+  // Filling a month that is already filled reshuffles all of it, the days
+  // carried in from the month before included.
+  const tag=key(monthStart).slice(0,7);
+  const again=Object.keys(S.assignments)
+    .some(k=>k.slice(0,7)===tag&&!S.pinned[k]&&!S.carried[k]);
+  if(again) noteOrder(tag);
   for(let d=new Date(monthStart); d<=monthEnd; d=addDays(d,1)){
     const k=key(d);
+    if(again&&!S.pinned[k]) delete S.carried[k];
     if(S.status[k]){ delete S.assignments[k]; delete S.pinned[k]; delete S.carried[k]; continue; }
     // a day carried in from last month's fill is kept, exactly like a hand-set one
     if(!S.pinned[k] && !S.carried[k]) delete S.assignments[k];
@@ -1807,15 +1809,27 @@ const COST={
   total:12000,          // a watch for someone already ahead on watches
   weekendRest:10,       // squared days short of FULL_REST after a weekend watch
   rest:1.5,             // the same after a weekday watch
+  repeat:650,           // the same person on the same day as the last fill
+  whim:500,             // a random nudge, new on every fill
   sameWeekday:800       // landing on the same weekday one or two weeks later
 };
+// repeat and whim only choose between orders that are otherwise as good: over a
+// whole month the two together come to less than one sameDept.
 const FULL_REST=28;
+// Who stood each day of a month before it was cleared or filled again, so that
+// the next fill can steer away from it. Kept only while the page is open.
+const lastOrder={};
+function noteOrder(tag){
+  const was={};
+  Object.keys(S.assignments).forEach(k=>{ if(k.slice(0,7)===tag) was[k]=S.assignments[k]; });
+  if(Object.keys(was).length) lastOrder[tag]=was;
+}
 
 // Fill the open days of a span as well as the rules allow. The wishes pull
 // against each other, so days are not settled one at a time: it starts from a
-// simple fill, then tries many small swaps and keeps the best month found. The
-// random numbers are seeded from the date, so the same crew and the same
-// history always give the same month. The first inMonth days of the span are the
+// simple fill, then tries many small swaps and keeps the best month found. Every
+// fill starts from new random numbers, so filling a month again gives a new
+// order that keeps to the same rules. The first inMonth days of the span are the
 // calendar month; any after that run on into the next one, which counts them.
 function arrangeDays(span,inMonth,hist,ahead,prevW){
   if(!span.length) return [];
@@ -1841,6 +1855,8 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
 
   const open=span.filter(d=>!S.assignments[key(d)]).map(d=>({
     d, n:num(d), wants:lean?dayWants(d):'',
+    was:(lastOrder[key(d).slice(0,7)]||{})[key(d)],
+    whim:crew.map(()=>Math.random()*COST.whim),
     can:crew.map((c,i)=>i).filter(i=>eligible(crew[i],d))
   })).filter(x=>x.can.length);
   if(!open.length) return [];
@@ -1896,7 +1912,7 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
     if(!x) return 0;
     if(i<0) return COST.empty;
     const c=crew[i];
-    let s=jitter(c.id,key(x.d));
+    let s=x.whim[i]+(x.was===c.id?COST.repeat:0);
     if(x.wants&&c.dept&&c.dept!==x.wants)
       s+=wkend(n)?COST.weekendSide+COST.weekendEarly*Math.max(0,monthEnds-n):COST.offBeat;
     if(wkend(n)&&leavingSoon(c,x.d)) s+=COST.leaving;
@@ -1936,7 +1952,7 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
     return s;
   };
 
-  let seed=(lo*2654435761)>>>0;
+  let seed=Math.floor(Math.random()*4294967296);
   const rnd=()=>{                             // mulberry32
     seed=(seed+0x6D2B79F5)>>>0;
     let t=seed;
@@ -3283,17 +3299,25 @@ document.getElementById('mlabel').onclick=openMonthPick;
 document.getElementById('gen').onclick=()=>{
   if(!assignable()){ toast('Add a named crew member who is embarked first'); return; }
   const y=view.getFullYear(), m=view.getMonth();
-  pushUndo('filling '+MONTHS[m]);
+  const again=monthKeys().has(key(new Date(y,m,1)).slice(0,7));
+  pushUndo((again?'reshuffling ':'filling ')+MONTHS[m]);
   generate(y,m);
   staleList=monthsAfter(y,m);
   renderRota();
-  toast('Filled '+MONTHS[m]+'. Days you set by hand were kept.');
+  toast((again?'Reshuffled ':'Filled ')+MONTHS[m]+'. Days you set by hand were kept.');
 };
 document.getElementById('clr').onclick=()=>{
   const y=view.getFullYear(),m=view.getMonth(),last=new Date(y,m+1,0).getDate();
   pushUndo('clearing '+MONTHS[m]);
+  noteOrder(key(new Date(y,m,1)).slice(0,7));
   for(let i=1;i<=last;i++){ const k=key(new Date(y,m,i));
     delete S.assignments[k]; delete S.pinned[k]; delete S.status[k]; delete S.carried[k]; }
+  // The days this month carried into the next go too, unless the next month has
+  // since been filled around them.
+  const nx=new Date(y,m+1,1), nk=key(nx).slice(0,7);
+  if(!monthKeys().has(nk)) Object.keys(S.carried).forEach(k=>{
+    if(k.slice(0,7)===nk&&!S.pinned[k]){ delete S.assignments[k]; delete S.carried[k]; }
+  });
   staleList=[];
   save(); renderRota(); toast('Cleared '+MONTHS[m]+' — Undo is there if you need it');
 };
