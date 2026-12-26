@@ -924,7 +924,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '18';
+const BUILD = '19';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -1787,6 +1787,9 @@ function generate(year,month){
   built.forEach(x=>place(x.d,x.id));
 
   save();
+  // how far the month moved from the order it had before, for the message
+  const had=dates.filter(d=>orderBefore(d,0)&&!S.pinned[key(d)]);
+  return {had:had.length, changed:had.filter(d=>S.assignments[key(d)]!==orderBefore(d,0)).length};
 }
 
 // What each kind of compromise costs. The firm rules (rest gap, rank days, the
@@ -1814,15 +1817,31 @@ const COST={
   sameWeekday:800       // landing on the same weekday one or two weeks later
 };
 // repeat and whim only choose between orders that are otherwise as good: over a
-// whole month the two together come to less than one sameDept.
+// whole month the two together come to less than one sameDept. If that leaves
+// too much of the last order standing, repeat is raised to each PUSH in turn,
+// which lets weekday alternation give way first and evenness only after it.
+const PUSH=[20000,60000,400000];
+const ENOUGH=0.5;       // the part of the month that should go to someone else
 const FULL_REST=28;
-// Who stood each day of a month before it was cleared or filled again, so that
-// the next fill can steer away from it. Kept only while the page is open.
-const lastOrder={};
+// The last two orders of a month, newest first, noted as it is cleared or filled
+// again so that the next fill can steer away from them. Kept apart from the rota
+// itself, holding crew ids only; losing it just means a plain random fill.
+const ORDERS='crewWatchRota.lastOrders';
+let lastOrder={};
+try{ lastOrder=plain(JSON.parse(localStorage.getItem(ORDERS)||'{}')); }catch(e){}
 function noteOrder(tag){
   const was={};
   Object.keys(S.assignments).forEach(k=>{ if(k.slice(0,7)===tag) was[k]=S.assignments[k]; });
-  if(Object.keys(was).length) lastOrder[tag]=was;
+  if(!Object.keys(was).length) return;
+  const old=Array.isArray(lastOrder[tag])?lastOrder[tag]:[];
+  delete lastOrder[tag];
+  lastOrder[tag]=[was].concat(old.slice(0,1));
+  Object.keys(lastOrder).slice(0,-12).forEach(k=>{ delete lastOrder[k]; });
+  try{ localStorage.setItem(ORDERS,JSON.stringify(lastOrder)); }catch(e){}
+}
+function orderBefore(d,back){
+  const o=lastOrder[key(d).slice(0,7)];
+  return Array.isArray(o)&&o[back]?o[back][key(d)]:undefined;
 }
 
 // Fill the open days of a span as well as the rules allow. The wishes pull
@@ -1855,7 +1874,7 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
 
   const open=span.filter(d=>!S.assignments[key(d)]).map(d=>({
     d, n:num(d), wants:lean?dayWants(d):'',
-    was:(lastOrder[key(d).slice(0,7)]||{})[key(d)],
+    was:orderBefore(d,0), older:orderBefore(d,1),
     whim:crew.map(()=>Math.random()*COST.whim),
     can:crew.map((c,i)=>i).filter(i=>eligible(crew[i],d))
   })).filter(x=>x.can.length);
@@ -1907,12 +1926,13 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
     return s+COST.share*off*off+COST.weekendAgain*mine*mine+COST.weekend*wk*wk
       +COST.lastMonth*(prevW[crew[i].id]||0)*we+COST.total*aheadTotal[i]*taken;
   };
+  let repeat=COST.repeat;
   const dayCost=n=>{
     const i=on[n], x=slot[n];
     if(!x) return 0;
     if(i<0) return COST.empty;
     const c=crew[i];
-    let s=x.whim[i]+(x.was===c.id?COST.repeat:0);
+    let s=x.whim[i]+(x.was===c.id?repeat:x.older===c.id?repeat/2:0);
     if(x.wants&&c.dept&&c.dept!==x.wants)
       s+=wkend(n)?COST.weekendSide+COST.weekendEarly*Math.max(0,monthEnds-n):COST.offBeat;
     if(wkend(n)&&leavingSoon(c,x.d)) s+=COST.leaving;
@@ -1962,60 +1982,76 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
   };
   const any=list=>list[Math.floor(rnd()*list.length)];
 
-  // a simple first fill, one day after another
-  open.forEach(x=>{
-    let best=-1, bs=Infinity;
-    x.can.forEach(i=>{
-      if(!fits(i,x.n)) return;
-      const was=crewCost(i);
-      put(i,x.n);
-      const s=dayCost(x.n)+joinCost(x.n-1)+joinCost(x.n)+crewCost(i)-was;
-      take(x.n);
-      if(s<bs){ bs=s; best=i; }
+  const attempt=()=>{
+    open.forEach(x=>{ take(x.n); });
+    // a simple first fill, one day after another
+    open.forEach(x=>{
+      let best=-1, bs=Infinity;
+      x.can.forEach(i=>{
+        if(!fits(i,x.n)) return;
+        const was=crewCost(i);
+        put(i,x.n);
+        const s=dayCost(x.n)+joinCost(x.n-1)+joinCost(x.n)+crewCost(i)-was;
+        take(x.n);
+        if(s<bs){ bs=s; best=i; }
+      });
+      put(best,x.n);
     });
-    put(best,x.n);
-  });
 
-  let now=0, bestCost=0, best=open.map(x=>on[x.n]);   // both measured from here
-  // A small crew leaves few legal arrangements, so it is given a longer look.
-  const HOT=3000000, COLD=500, STEPS=aboard.filter(Boolean).length<9?900000:350000;
-  for(let step=0;step<STEPS;step++){
-    const heat=HOT*Math.pow(COLD/HOT,step/STEPS);
-    const x=any(open), i=any(x.can), was=on[x.n];
-    if(i===was) continue;
-    // Putting someone here may mean lifting them off a day close by, which then
-    // goes to whoever they replaced or to somebody else.
-    const near=watches[i].filter(o=>Math.abs(o-x.n)<MIN_GAP);
-    if(near.length>1||(near.length&&!slot[near[0]])) continue;
-    let other=near.length?near[0]:null;
-    if(other===null&&rnd()<0.5){              // or trade two days outright
-      const mine=watches[i].filter(o=>slot[o]);
-      if(mine.length) other=any(mine);
-    }
-    const second=other===null?-1:(was>=0&&rnd()<0.6?was:any(slot[other].can));
-    const days=other===null?[x.n]:[x.n,other];
-    const people=[...new Set([i,was,second].filter(p=>p>=0))];
-    const before=touching(days,people);
-    take(x.n); if(other!==null) take(other);
-    let ok=fits(i,x.n);
-    if(ok){
-      put(i,x.n);
-      if(other!==null&&second>=0&&fits(second,other)) put(second,other);
-    }
-    if(ok){
-      const change=touching(days,people)-before;
-      ok=change<=0||rnd()<Math.exp(-change/heat);
+    let now=0, bestCost=0, best=open.map(x=>on[x.n]);   // both measured from here
+    // A small crew leaves few legal arrangements, so it is given a longer look.
+    const HOT=3000000, COLD=500, STEPS=aboard.filter(Boolean).length<9?900000:350000;
+    for(let step=0;step<STEPS;step++){
+      const heat=HOT*Math.pow(COLD/HOT,step/STEPS);
+      const x=any(open), i=any(x.can), was=on[x.n];
+      if(i===was) continue;
+      // Putting someone here may mean lifting them off a day close by, which then
+      // goes to whoever they replaced or to somebody else.
+      const near=watches[i].filter(o=>Math.abs(o-x.n)<MIN_GAP);
+      if(near.length>1||(near.length&&!slot[near[0]])) continue;
+      let other=near.length?near[0]:null;
+      if(other===null&&rnd()<0.5){              // or trade two days outright
+        const mine=watches[i].filter(o=>slot[o]);
+        if(mine.length) other=any(mine);
+      }
+      const second=other===null?-1:(was>=0&&rnd()<0.6?was:any(slot[other].can));
+      const days=other===null?[x.n]:[x.n,other];
+      const people=[...new Set([i,was,second].filter(p=>p>=0))];
+      const before=touching(days,people);
+      take(x.n); if(other!==null) take(other);
+      let ok=fits(i,x.n);
       if(ok){
-        now+=change;
-        if(now<bestCost-1e-6){ bestCost=now; best=open.map(o=>on[o.n]); }
+        put(i,x.n);
+        if(other!==null&&second>=0&&fits(second,other)) put(second,other);
+      }
+      if(ok){
+        const change=touching(days,people)-before;
+        ok=change<=0||rnd()<Math.exp(-change/heat);
+        if(ok){
+          now+=change;
+          if(now<bestCost-1e-6){ bestCost=now; best=open.map(o=>on[o.n]); }
+        }
+      }
+      if(!ok){
+        take(x.n); if(other!==null) take(other);
+        put(was,x.n); if(other!==null) put(i,other);
       }
     }
-    if(!ok){
-      take(x.n); if(other!==null) take(other);
-      put(was,x.n); if(other!==null) put(i,other);
-    }
+    return best;
+  };
+
+  const before=open.filter(x=>x.was&&x.n<=monthEnds);
+  const moved=order=>open.filter((x,j)=>x.was&&x.n<=monthEnds
+    &&(order[j]<0||crew[order[j]].id!==x.was)).length;
+  let order=attempt();
+  for(let p=0;p<PUSH.length&&moved(order)<before.length*ENOUGH;p++){
+    // the last push is only for an order that would not budge at all
+    if(p===PUSH.length-1&&moved(order)>0) break;
+    repeat=PUSH[p];
+    const next=attempt();
+    if(moved(next)>moved(order)) order=next;
   }
-  return open.map((x,j)=>({d:x.d,id:best[j]<0?null:crew[best[j]].id})).filter(x=>x.id);
+  return open.map((x,j)=>({d:x.d,id:order[j]<0?null:crew[order[j]].id})).filter(x=>x.id);
 }
 
 /* =========================================================================
@@ -3301,10 +3337,12 @@ document.getElementById('gen').onclick=()=>{
   const y=view.getFullYear(), m=view.getMonth();
   const again=monthKeys().has(key(new Date(y,m,1)).slice(0,7));
   pushUndo((again?'reshuffling ':'filling ')+MONTHS[m]);
-  generate(y,m);
+  const r=generate(y,m);
   staleList=monthsAfter(y,m);
   renderRota();
-  toast((again?'Reshuffled ':'Filled ')+MONTHS[m]+'. Days you set by hand were kept.');
+  toast(!r.had ? 'Filled '+MONTHS[m]+'. Days you set by hand were kept.'
+    : r.changed ? 'Reshuffled '+MONTHS[m]+': '+r.changed+' of '+r.had+' days changed'
+    : 'No other order fits the rules for '+MONTHS[m]+' with this crew');
 };
 document.getElementById('clr').onclick=()=>{
   const y=view.getFullYear(),m=view.getMonth(),last=new Date(y,m+1,0).getDate();
