@@ -924,7 +924,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '14';
+const BUILD = '15';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -3972,6 +3972,13 @@ function bootApp(){
 }
 wireLock();
 openLock();
+</script>
+<script>
+// Keep a copy of the app for opening without internet. Only works from the web
+// address; a downloaded file is already on the device.
+if('serviceWorker' in navigator && location.protocol.startsWith('http')){
+  navigator.serviceWorker.register('sw.js').catch(()=>{});
+}
 </script>
 </body>
 </html>
