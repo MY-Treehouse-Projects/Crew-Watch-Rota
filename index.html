@@ -813,7 +813,7 @@ main{padding:16px 14px 60px;max-width:1180px;margin:0 auto}
 
     <div class="set">
       <h3>Weekend department lean</h3>
-      <p>Alternate the weekends: Deck on Saturday and Interior on Sunday, then Interior on Saturday and Deck on Sunday the weekend after, right through the month and into the next. Weekdays alternate the same way, day by day. The odd day breaks step when nobody from that department is free, or when someone joining or leaving is due that day.</p>
+      <p>Alternate the weekends: Deck on Saturday and Interior on Sunday, then Interior on Saturday and Deck on Sunday the weekend after, right through the month and into the next. Weekdays alternate the same way, day by day. The weekend swap comes first, so a Friday and Saturday, or a Sunday and Monday, can share a department. A weekend only breaks step when nobody from that department is free, or when you set a day by hand.</p>
       <div class="seg" id="segLean">
         <button data-v="1">On</button><button data-v="0">Off</button>
       </div>
@@ -924,7 +924,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '15';
+const BUILD = '16';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -1570,8 +1570,14 @@ function eligible(c,d){
   return true;
 }
 
-// The first weekend day a new arrival can take, leaning to their department.
-// Their arrival day is excluded, so a Saturday arrival picks up the Sunday.
+// Whether a day would put someone on the other department's side of a weekend.
+// The weekend swap comes before the joining and leaving rules, so neither of
+// them may use such a day.
+function wrongSide(c,d){
+  return !!Number(S.settings.lean)&&isWeekend(d)&&!!c.dept&&c.dept!==weekendWants(d);
+}
+// The first weekend day a new arrival can take on their own department's side.
+// Their arrival day is excluded, so a Saturday arrival may pick up the Sunday.
 function firstWeekendAboard(c){
   const f=parseKey(c.from);
   if(!f) return null;
@@ -1579,9 +1585,19 @@ function firstWeekendAboard(c){
   for(let i=0;i<28;i++){
     const day=addDays(start,i);
     if(!isWeekend(day)) continue;
-    const sat=weekendAnchor(day), sun=addDays(sat,1);
-    const order=(c.dept && weekendWants(sun)===c.dept) ? [sun,sat] : [sat,sun];
-    for(const x of order) if(x>=start && eligible(c,x)) return x;
+    if(eligible(c,day)&&!wrongSide(c,day)) return day;
+  }
+  return null;
+}
+// The last watch before someone flies out: the day before, stepping back past
+// days they cannot stand. A Chief Officer or Chief Stew flying out on a
+// Saturday steps back past the Friday to the Thursday.
+function lastWatchAboard(c){
+  const to=parseKey(c.to);
+  if(!to) return null;
+  for(let i=1;i<=7;i++){
+    const d=addDays(to,-i);
+    if(!S.status[key(d)]&&eligible(c,d)&&!wrongSide(c,d)) return d;
   }
   return null;
 }
@@ -1675,9 +1691,8 @@ function generate(year,month){
   dates.forEach(d=>{
     const k=key(d), c=S.carried[k]&&!S.pinned[k]?crewOn(k):null;
     if(!c) return;
-    const wrongSide=!!Number(S.settings.lean)&&isWeekend(d)&&c.dept&&c.dept!==weekendWants(d);
-    if(wrongSide||cannotFollow(c,crewOn(key(addDays(d,-1))))
-                ||cannotFollow(c,crewOn(key(addDays(d,1))))){
+    if(wrongSide(c,d)||cannotFollow(c,crewOn(key(addDays(d,-1))))
+                 ||cannotFollow(c,crewOn(key(addDays(d,1))))){
       delete S.assignments[k]; delete S.carried[k];
     }
   });
@@ -1752,15 +1767,7 @@ function generate(year,month){
   }).sort((a,b)=>parseKey(a.to)-parseKey(b.to));
 
   leavers.forEach(c=>{
-    // The day before they fly, and nothing else. A Chief Officer or Chief Stew
-    // flying out on a Saturday steps back past the Friday to the Thursday.
-    const to=parseKey(c.to);
-    let last=null;
-    for(let i=1;i<=7;i++){
-      const d=addDays(to,-i);
-      if(S.status[key(d)]) continue;        // vessel day — keep stepping back
-      if(eligible(c,d)){ last=d; break; }
-    }
+    const last=lastWatchAboard(c);
     if(!last||!inMonth(last)||S.status[key(last)]||S.assignments[key(last)]) return;
     if(!gapOk(c,last)||!pairOk(c,last)) return;
     place(last,c.id);
@@ -1777,8 +1784,9 @@ function generate(year,month){
 // Second Officer pairing, dates aboard) are not here: they are never traded.
 const COST={
   empty:1000000,        // a day with nobody on it
-  weekendSide:150000,   // a weekend day stood by the wrong department
+  weekendSide:400000,   // a weekend day stood by the wrong department
   sameDept:40000,       // two days running from one department
+  edge:15000,           // the same, but Friday into Saturday or Sunday into Monday
   leaving:20000,        // a weekend given to someone about to fly out
   offBeat:300,          // a weekday out of step with the weekend pattern
   share:5000,           // squared distance from a fair share of the month
@@ -1882,7 +1890,8 @@ function arrangeDays(span,hist,ahead,prevW){
   const joinCost=n=>{                         // between day n and the day after
     const a=on[n], b=on[n+1];
     if(a===undefined||b===undefined||a<0||b<0) return 0;
-    return crew[a].dept&&crew[a].dept===crew[b].dept?COST.sameDept:0;
+    return crew[a].dept&&crew[a].dept===crew[b].dept
+      ?(wkend(n)!==wkend(n+1)?COST.edge:COST.sameDept):0;
   };
 
   const clash=crew.map(a=>crew.map(b=>cannotFollow(a,b)));
@@ -2248,7 +2257,7 @@ function renderWhy(y,m){
     if(!d||d<monthStart||d>new Date(y,m,last)) return;
     if(S.assignments[key(d)]!==c.id) return;
     lines.push(esc(c.name)+' joins '+fmtShort(parseKey(c.from))+' — no watch on the travel '
-      +'day, so their first weekend aboard is '+DOW_LONG[d.getDay()]+' '+d.getDate()
+      +'day, so their first weekend watch is '+DOW_LONG[d.getDay()]+' '+d.getDate()
       +(c.dept?', which is the '+c.dept+' side of that weekend.':'.'));
   });
 
@@ -2391,6 +2400,17 @@ function renderWarnings(y,m){
     +' better placed elsewhere. Refill the month to move '
     +(wrongDay.length===1?'it':'them')+', or tap the day to set it by hand.');
 
+  // Weekend days off the swap: built before it, set by hand, or nobody free.
+  const offSide=[];
+  for(let i=1;i<=last;i++){
+    const d=new Date(y,m,i), c=crewOn(key(d));
+    if(c&&wrongSide(c,d)) offSide.push(DOW_LONG[d.getDay()]+' '+fmtShort(d)+' has '+esc(c.name)
+      +' but is '+(weekendWants(d)==='Deck'?'a Deck':'an Interior')+' day'
+      +(S.pinned[key(d)]?' (set by hand)':''));
+  }
+  if(offSide.length) out.push('Weekend out of step: '+offSide.join('; ')
+    +'. Refilling the month fixes this unless the day was set by hand or nobody else is free.');
+
   // Two people who should not stand back to back, looking one day past each end
   // of the month. Left alone when both days were set by hand.
   const together=[];
@@ -2417,11 +2437,7 @@ function renderWarnings(y,m){
     if(!c.to) return;
     const t=parseKey(c.to);
     if(t<monthStart||t>addDays(monthEnd,7)) return;
-    let lastDay=null;
-    for(let i=1;i<=7;i++){
-      const d=addDays(t,-i);
-      if(eligible(c,d)){ lastDay=d; break; }
-    }
+    const lastDay=lastWatchAboard(c);
     if(!lastDay||lastDay<monthStart||lastDay>monthEnd) return;
     if(S.assignments[key(lastDay)]!==c.id)
       out.push(esc(c.name)+' leaves '+fmtShort(t)+' — their last watch before going ('
