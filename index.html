@@ -822,8 +822,9 @@ main{padding:16px 14px 60px;max-width:1180px;margin:0 auto}
     <div class="set">
       <h3>Rest between watches</h3>
       <p>Nobody is given two watches inside six days of each other, and never two days
-         running. This one is absolute — the rota leaves a day empty and tells you
-         rather than break it. Filling every day of a month under that gap takes about
+         running. The rota leaves a day empty and tells you rather than break it.
+         The one exception is a refill that could not change the order any other way, and
+         that is listed under the calendar. Filling every day of a month under that gap takes about
          ten crew aboard; below that some days come back for you to place by hand.</p>
     </div>
 
@@ -924,7 +925,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '19';
+const BUILD = '20';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -1515,30 +1516,17 @@ function named(c){ return !!(c.name && c.name.trim()); }
 function rostered(c){ return !c.archived && named(c) && (c.embarked || !!c.from); }
 function assignable(){ return S.crew.some(rostered); }
 function active(c){ return !c.archived; }
-// Chief Officer and Chief Stew never stand a Friday or a Sunday. They take
-// Monday to Thursday, and Saturday as their only weekend day.
-// Chief Officer stands Saturday, Chief Stew stands Sunday. Neither stands a
-// Friday, and neither takes the other's weekend day. Both cover Mon-Thu.
-const SAT_RANK=/^chief\s+officer$/i;      // weekend day: Saturday
-const SUN_RANK=/^chief\s+stew/i;          // weekend day: Sunday
-function weekendDayOf(c){
-  const r=(c.rank||'').trim();
-  if(SAT_RANK.test(r)) return 6;
-  if(SUN_RANK.test(r)) return 0;
-  return null;
-}
-function restrictedRank(c){ return weekendDayOf(c)!==null; }
+// Days the fill leaves out for a crew member.
+const FIXED=[[/^chief\s+officer$/i,6],[/^chief\s+stew/i,0]];
 function blockedDay(c,d){
-  const mine=weekendDayOf(c);
-  if(mine===null) return false;
+  const f=FIXED.find(x=>x[0].test((c.rank||'').trim()));
+  if(!f) return false;
   const w=d.getDay();
-  if(w===5) return true;                     // never a Friday
-  if(w===0||w===6) return w!==mine;          // only their own weekend day
-  return false;
+  return w===5||(isWeekend(d)&&w!==f[1]);
 }
 // The Second Officer never stands the day before or the day after the Chief Stew
-// or the Second Stew. Like the rank weekend days, this binds only what the rota
-// builds itself; a day set by hand stands.
+// or the Second Stew. This binds only what the rota builds itself; a day set by
+// hand stands.
 const SECOND_OFFICER=/^second\s+officer/i;
 const SENIOR_STEW=/^(chief|second)\s+stew/i;
 function cannotFollow(a,b){
@@ -1553,9 +1541,7 @@ function leavingSoon(c,d){
   const gap=Math.round((parseKey(c.to)-d)/DAY);
   return gap>0 && gap<=7;
 }
-// Everything except the rank restriction — who could stand this day if you
-// put them there by hand. The rota won't choose these for a blocked day, but
-// you can, and that choice stands.
+// Who could stand this day if you put them there by hand.
 function pickable(c,d){
   if(c.archived) return false;          // left the boat; kept only for the record
   if(!named(c)) return false;
@@ -1566,7 +1552,7 @@ function pickable(c,d){
 }
 function eligible(c,d){
   if(!pickable(c,d)) return false;
-  if(blockedDay(c,d)) return false;     // rank: only the rota is bound by this
+  if(blockedDay(c,d)) return false;
   return true;
 }
 
@@ -1597,8 +1583,7 @@ function firstWeekendAboard(c){
   return null;
 }
 // The last watch before someone flies out: the day before, stepping back past
-// days they cannot stand. A Chief Officer or Chief Stew flying out on a
-// Saturday steps back past the Friday to the Thursday.
+// days they cannot stand.
 function lastWatchAboard(c){
   const to=parseKey(c.to);
   if(!to) return null;
@@ -1792,13 +1777,15 @@ function generate(year,month){
   return {had:had.length, changed:had.filter(d=>S.assignments[key(d)]!==orderBefore(d,0)).length};
 }
 
-// What each kind of compromise costs. The firm rules (rest gap, rank days, the
+// What each kind of compromise costs. The firm rules (rest gap, the
 // Second Officer pairing, dates aboard) are not here: they are never traded.
 // The order that matters most: nobody takes a second weekend day while someone
 // else has none (2 x weekendAgain) beats the weekend swap (weekendSide), which
 // beats equal watches (2 x share), which beats alternating through the week.
 const COST={
   empty:50000000,       // a day with nobody on it
+  shortRest:8000000,    // each day short of the rest gap; last resort only
+  pairing:5000000,      // the Second Officer beside either stew; last resort only
   weekendSide:1200000,  // a weekend day stood by the wrong department
   share:150000,         // squared distance from an equal share of the month
   weekendAgain:1000000, // squared weekend days in the month
@@ -1821,6 +1808,11 @@ const COST={
 // too much of the last order standing, repeat is raised to each PUSH in turn,
 // which lets weekday alternation give way first and evenness only after it.
 const PUSH=[20000,60000,400000];
+// If the order still has not moved at all, rules give way one at a time: first the
+// Second Officer pairing, then the rest gap a day at a time. Each entry is
+// [keep the pairing, shortest gap].
+const LAST_RESORT=[[false,MIN_GAP],[false,MIN_GAP-1],[false,MIN_GAP-2]];
+const RESORT_PUSH=3000000;
 const ENOUGH=0.5;       // the part of the month that should go to someone else
 const FULL_REST=28;
 // The last two orders of a month, newest first, noted as it is cleared or filled
@@ -1919,6 +1911,7 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
       if(j+1<w.length){
         const gap=w[j+1]-n, short=Math.max(0,FULL_REST-gap);
         s+=short*short*(isWe?COST.weekendRest:COST.rest);
+        if(gap<MIN_GAP) s+=COST.shortRest*(MIN_GAP-gap);
         if(gap===7||gap===14) s+=COST.sameWeekday;
       }
     }
@@ -1941,14 +1934,16 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
   const joinCost=n=>{                         // between day n and the day after
     const a=on[n], b=on[n+1];
     if(a===undefined||b===undefined||a<0||b<0) return 0;
-    return crew[a].dept&&crew[a].dept===crew[b].dept
-      ?(wkend(n)!==wkend(n+1)?COST.edge:COST.sameDept):0;
+    return (clash[a][b]?COST.pairing:0)+(crew[a].dept&&crew[a].dept===crew[b].dept
+      ?(wkend(n)!==wkend(n+1)?COST.edge:COST.sameDept):0);
   };
 
   const clash=crew.map(a=>crew.map(b=>cannotFollow(a,b)));
+  let pairing=true, shortest=MIN_GAP;
   const fits=(i,n)=>{
     if(slot[n].can.indexOf(i)<0) return false;
-    for(const o of watches[i]) if(Math.abs(o-n)<MIN_GAP) return false;
+    for(const o of watches[i]) if(Math.abs(o-n)<shortest) return false;
+    if(!pairing) return true;
     const a=on[n-1], b=on[n+1];
     return !(a>=0&&clash[i][a])&&!(b>=0&&clash[i][b]);
   };
@@ -2007,7 +2002,7 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
       if(i===was) continue;
       // Putting someone here may mean lifting them off a day close by, which then
       // goes to whoever they replaced or to somebody else.
-      const near=watches[i].filter(o=>Math.abs(o-x.n)<MIN_GAP);
+      const near=watches[i].filter(o=>Math.abs(o-x.n)<shortest);
       if(near.length>1||(near.length&&!slot[near[0]])) continue;
       let other=near.length?near[0]:null;
       if(other===null&&rnd()<0.5){              // or trade two days outright
@@ -2050,6 +2045,11 @@ function arrangeDays(span,inMonth,hist,ahead,prevW){
     repeat=PUSH[p];
     const next=attempt();
     if(moved(next)>moved(order)) order=next;
+  }
+  if(before.length) for(const [keep,gap] of LAST_RESORT){
+    if(moved(order)>0) break;
+    pairing=keep; shortest=gap; repeat=RESORT_PUSH;
+    order=attempt();
   }
   return open.map((x,j)=>({d:x.d,id:order[j]<0?null:crew[order[j]].id})).filter(x=>x.id);
 }
@@ -2324,10 +2324,7 @@ function renderWhy(y,m){
   if(wd.length) lines.push('After a weekend watch, the next one is held off for as long as '
     +'the crew aboard allows.');
   lines.push('Nobody is placed within '+MIN_GAP+' days of their own last watch — '
-    +'that gap is never relaxed, so a day is left empty before it is broken.');
-  // The rank weekend rule is deliberately not explained here, or anywhere else
-  // on screen. It still governs what the rota builds — see weekendDayOf and
-  // blockedDay — it is simply not described to the reader.
+    +'a day is left empty before that gap is broken, unless a refill had no other way to change.');
 
   S.crew.forEach(c=>{
     if(!c.from||!named(c)||c.archived) return;
@@ -2409,8 +2406,8 @@ function renderWarnings(y,m){
     // how many crew a month this long needs if nobody may work inside MIN_GAP days
     const have=S.crew.filter(rostered).length;
     out.push(restedOut+' day'+(restedOut===1?' is':'s are')+' unfilled because everyone '
-      +'available already has a watch inside '+MIN_GAP+' days. The rest gap is never '
-      +'broken, so these are left for you to place by hand. You have '+have+' crew aboard; '
+      +'available already has a watch inside '+MIN_GAP+' days. A day is left empty '
+      +'before that gap is broken, so these are left for you to place by hand. You have '+have+' crew aboard; '
       +'a month this long needs about 10 to fill every day under a '+MIN_GAP+'-day gap.');
   }
   // when nobody at all can stand a watch the first-run prompt says so; don't repeat it
@@ -2463,9 +2460,7 @@ function renderWarnings(y,m){
     +(offDates.length>4?'; and '+(offDates.length-4)+' more':'')
     +'. Refill the month to move '+(offDates.length===1?'it':'them')+'.');
 
-  // A rank landing on a day its rank does not cover is reported as a day worth
-  // refilling, without naming rank as the reason. The rota never places one
-  // there itself; this only catches a rank edited after a month was built.
+  // Watches left over from before a crew member's details were edited.
   const wrongDay=[];
   for(let i=1;i<=last;i++){
     const d=new Date(y,m,i), k=key(d), id=S.assignments[k];
@@ -2500,6 +2495,21 @@ function renderWarnings(y,m){
   }
   if(together.length) out.push(together.join('; ')+' — these should not be back to back. '
     +'Refill the month, or tap one of the days to change it.');
+
+  // Rest gaps shorter than the rule, looking back into the month before.
+  const tight=[];
+  for(let i=1;i<=last;i++){
+    const d=new Date(y,m,i), c=crewOn(key(d));
+    if(!c) continue;
+    for(let g=1;g<MIN_GAP;g++){
+      const e=addDays(d,-g);
+      if(crewOn(key(e))!==c) continue;
+      if(!(S.pinned[key(d)]&&S.pinned[key(e)])) tight.push(esc(c.name)+' on '+fmtShort(e)+' and '+fmtShort(d));
+      break;
+    }
+  }
+  if(tight.length) out.push('Less than '+MIN_GAP+' days between watches: '+tight.join('; ')
+    +'. The rota only does this around a day set by hand, or when a refill had no other way to change.');
 
   // joining and departing crew
   S.crew.forEach(c=>{
@@ -2762,9 +2772,7 @@ function buildSheet(y,m){
 /* =========================================================================
    Render — crew
    ========================================================================= */
-// Rank drives the whole weekend rule, so it belongs on the collapsed row —
-// otherwise finding the Chief Officer among eighteen names means opening
-// every card in turn.
+// Rank sits on the collapsed row, so nobody has to open every card to find it.
 // Saves counting rows to find out who is actually aboard.
 function renderCrewCount(){
   const el=document.getElementById('crewcount'); if(!el) return;
@@ -2948,9 +2956,7 @@ function openAssign(k){
     ? 'Currently '+(crewById(cur)?crewById(cur).name:'unknown')+'. Pick someone else, or clear the day.'
     : 'Nobody on this day yet.';
 
-  // No rank-based reordering either: sinking the blocked ones to the bottom
-  // would signal the rule just as plainly as labelling them. Everyone pickable
-  // is listed in the ordinary order.
+  // Everyone pickable is listed in the ordinary order.
   const avail=S.crew.filter(c=>pickable(c,d));
   const rest=S.crew.filter(c=>!pickable(c,d)&&named(c)&&active(c));
   const {t,w}=monthCounts(d.getFullYear(),d.getMonth());
@@ -2986,9 +2992,6 @@ function openAssign(k){
     if(pw[c.id]) bits.push(pw[c.id]+' w/e last month');
     const n=near(c.id);
     if(n) bits.push(n);
-    // Nothing here says anything about the rank weekend rule. A rank-blocked
-    // crew member is offered exactly like anyone else and reads the same; the
-    // rule lives in blockedDay and binds only what the rota builds itself.
     h+='<button class="opt'+(cur===c.id?' sel':'')+'" data-pick="'+c.id+'"'
       +' data-name="'+esc((c.name||'').toLowerCase())+'">'
       +'<span class="optnm">'+esc(c.name)+'</span>'
@@ -3342,7 +3345,7 @@ document.getElementById('gen').onclick=()=>{
   renderRota();
   toast(!r.had ? 'Filled '+MONTHS[m]+'. Days you set by hand were kept.'
     : r.changed ? 'Reshuffled '+MONTHS[m]+': '+r.changed+' of '+r.had+' days changed'
-    : 'No other order fits the rules for '+MONTHS[m]+' with this crew');
+    : 'No other order is possible for '+MONTHS[m]+' with this crew');
 };
 document.getElementById('clr').onclick=()=>{
   const y=view.getFullYear(),m=view.getMonth(),last=new Date(y,m+1,0).getDate();
