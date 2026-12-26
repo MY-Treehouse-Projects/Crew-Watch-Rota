@@ -813,7 +813,7 @@ main{padding:16px 14px 60px;max-width:1180px;margin:0 auto}
 
     <div class="set">
       <h3>Weekend department lean</h3>
-      <p>Alternate the weekends: Deck on Saturday and Interior on Sunday, then Interior on Saturday and Deck on Sunday the weekend after, right through the month and into the next. Weekdays alternate the same way, day by day. The weekend swap comes first, so a Friday and Saturday, or a Sunday and Monday, can share a department. A weekend only breaks step when nobody from that department is free, or when you set a day by hand.</p>
+      <p>Alternate the weekends: Deck on Saturday and Interior on Sunday, then Interior on Saturday and Deck on Sunday the weekend after, right through the month and into the next. Weekdays alternate the same way as far as equal watches allow: when the departments are different sizes, sharing the watches equally comes first. The weekend swap is kept, so a Friday and Saturday, or a Sunday and Monday, can share a department. Once everyone in one department has had a weekend day that month, the other department covers the rest until everybody has had one.</p>
       <div class="seg" id="segLean">
         <button data-v="1">On</button><button data-v="0">Off</button>
       </div>
@@ -829,7 +829,7 @@ main{padding:16px 14px 60px;max-width:1180px;margin:0 auto}
 
     <div class="set">
       <h3>Weekend counters</h3>
-      <p>Weekends are shared out evenly within each department, going first to whoever has had the fewest. After a weekend watch, the next one is held off for as long as the crew aboard allows. Resetting starts the cycle again from zero for everybody.</p>
+      <p>Everyone aboard for the whole month is given as near to the same number of watches as possible. Weekend days are shared the same way: nobody takes a second in a month until everyone who can has had one. The odd extra goes to whoever has had the fewest so far. After a weekend watch, the next one is held off for as long as the crew aboard allows. Resetting starts the cycle again from zero for everybody.</p>
       <div class="actions" style="margin:0">
         <button class="btn ghost" id="resetwk">Reset weekend cycle</button>
       </div>
@@ -924,7 +924,7 @@ const STORE = 'crewWatchRota.v1';
 // version has its crew brought across and everything else started fresh,
 // because months and settings built under the old rules no longer hold.
 const APP_VERSION = 3;
-const BUILD = '16';
+const BUILD = '17';
 const BUILD_DATE = 'December 2026';
 // Days the vessel is not running a watch at all. They hold no crew and are
 // skipped when a month is filled — the rotation simply picks up the next day.
@@ -1576,6 +1576,13 @@ function eligible(c,d){
 function wrongSide(c,d){
   return !!Number(S.settings.lean)&&isWeekend(d)&&!!c.dept&&c.dept!==weekendWants(d);
 }
+// A weekend day the other department is rightly covering: everyone on the side
+// whose turn it was has had at least as many weekend days this month as the
+// person standing it.
+function coversWeekend(c,d,w){
+  return wrongSide(c,d)&&!S.crew.some(o=>o.dept===weekendWants(d)
+    &&eligible(o,d)&&(w[o.id]||0)<(w[c.id]||0));
+}
 // The first weekend day a new arrival can take on their own department's side.
 // Their arrival day is excluded, so a Saturday arrival may pick up the Sunday.
 function firstWeekendAboard(c){
@@ -1774,7 +1781,7 @@ function generate(year,month){
   });
 
   /* --- 3. everything else, weighed up together --------------------------- */
-  const built=arrangeDays(dates.concat(carryDates),hist,ahead,prevW);
+  const built=arrangeDays(dates.concat(carryDates),dates.length,hist,ahead,prevW);
   built.forEach(x=>place(x.d,x.id));
 
   save();
@@ -1782,17 +1789,22 @@ function generate(year,month){
 
 // What each kind of compromise costs. The firm rules (rest gap, rank days, the
 // Second Officer pairing, dates aboard) are not here: they are never traded.
+// The order that matters most: nobody takes a second weekend day while someone
+// else has none (2 x weekendAgain) beats the weekend swap (weekendSide), which
+// beats equal watches (2 x share), which beats alternating through the week.
 const COST={
-  empty:1000000,        // a day with nobody on it
-  weekendSide:400000,   // a weekend day stood by the wrong department
+  empty:50000000,       // a day with nobody on it
+  weekendSide:1200000,  // a weekend day stood by the wrong department
+  share:150000,         // squared distance from an equal share of the month
+  weekendAgain:1000000, // squared weekend days in the month
+  weekendEarly:20000,   // each day sooner that a weekend leaves the swap
   sameDept:40000,       // two days running from one department
   edge:15000,           // the same, but Friday into Saturday or Sunday into Monday
   leaving:20000,        // a weekend given to someone about to fly out
   offBeat:300,          // a weekday out of step with the weekend pattern
-  share:5000,           // squared distance from a fair share of the month
-  weekend:4000,         // squared weekends above the rest of the department
+  weekend:4000,         // squared lifetime weekends above the rest of the department
   lastMonth:1500,       // a weekend for someone who had one last month
-  total:600,            // a watch for someone already ahead on watches
+  total:12000,          // a watch for someone already ahead on watches
   weekendRest:10,       // squared days short of FULL_REST after a weekend watch
   rest:1.5,             // the same after a weekday watch
   sameWeekday:800       // landing on the same weekday one or two weeks later
@@ -1803,8 +1815,9 @@ const FULL_REST=28;
 // against each other, so days are not settled one at a time: it starts from a
 // simple fill, then tries many small swaps and keeps the best month found. The
 // random numbers are seeded from the date, so the same crew and the same
-// history always give the same month.
-function arrangeDays(span,hist,ahead,prevW){
+// history always give the same month. The first inMonth days of the span are the
+// calendar month; any after that run on into the next one, which counts them.
+function arrangeDays(span,inMonth,hist,ahead,prevW){
   if(!span.length) return [];
   const num=d=>Math.round(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/DAY);
   const lean=!!Number(S.settings.lean);
@@ -1833,23 +1846,22 @@ function arrangeDays(span,hist,ahead,prevW){
   if(!open.length) return [];
   const slot={}; open.forEach(x=>{ slot[x.n]=x; });
 
-  // A fair share: every day is split evenly between the people it suits, so
-  // someone aboard for half the month is due about half the watches.
-  const share=crew.map(()=>0);
-  span.forEach(d=>{
-    const can=crew.map((c,i)=>i).filter(i=>eligible(crew[i],d));
-    const suits=lean?can.filter(i=>!crew[i].dept||crew[i].dept===dayWants(d)):can;
-    const pool=suits.length?suits:can;
-    pool.forEach(i=>{ share[i]+=1/pool.length; });
-  });
-  const most=Math.ceil(span.length/MIN_GAP);
+  // An equal share: everyone aboard all month is due the same number of
+  // watches, whatever their rank or department. Someone aboard for half the
+  // month is due about half as many.
+  const month=span.slice(0,inMonth);
+  const aboard=crew.map(c=>month.filter(d=>pickable(c,d)).length);
+  const allAboard=aboard.reduce((a,b)=>a+b,0);
+  const share=aboard.map(n=>allAboard?month.length*n/allAboard:0);
+  const most=Math.ceil(month.length/MIN_GAP);
   share.forEach((v,i)=>{ share[i]=Math.min(v,most); });
 
-  // Lifetime counts are compared inside a department, since the pattern hands
-  // each department half the days whatever its size. They are held to a narrow
-  // band so someone back from leave is not loaded up to catch the others.
-  const standing=(what,low,high)=>crew.map(c=>{
-    const v=crew.filter(o=>rostered(o)&&(!lean||o.dept===c.dept))
+  // Lifetime counts decide who takes the odd one over. Weekends are compared
+  // inside a department, since the swap hands each department half the weekend
+  // days whatever its size. Both are held to a narrow band so someone back from
+  // leave is not loaded up to catch the others.
+  const standing=(what,byDept,low,high)=>crew.map(c=>{
+    const v=crew.filter(o=>rostered(o)&&(!byDept||o.dept===c.dept))
       .map(o=>hist[o.id][what]).sort((a,b)=>a-b);
     const mid=v.length?v[Math.floor(v.length/2)]:0;
     return Math.max(low,Math.min(high,hist[c.id][what]-mid));
@@ -1857,16 +1869,18 @@ function arrangeDays(span,hist,ahead,prevW){
   // weekends already placed in this span are counted below, so leave them out
   const inSpan=watches.map(w=>w.filter(n=>n>=lo&&n<=hi));
   inSpan.forEach((w,i)=>{ hist[crew[i].id].weekend-=w.filter(wkend).length; });
-  const aheadWeekend=standing('weekend',-1,3).map(v=>v+1);
+  const aheadWeekend=standing('weekend',lean,-1,3).map(v=>v+1);
   inSpan.forEach((w,i)=>{ hist[crew[i].id].weekend+=w.filter(wkend).length; });
-  const aheadTotal=standing('total',-3,3);
+  const aheadTotal=standing('total',false,-3,3);
 
+  const monthEnds=month.length?num(month[month.length-1]):lo-1;
   const crewCost=i=>{
     const w=watches[i];
-    let taken=0, we=0, s=0;
+    let taken=0, we=0, mine=0, s=0;    // mine: weekend days in the month itself
     for(let j=0;j<w.length;j++){
       const n=w[j], isWe=wkend(n);
-      if(n>=lo&&n<=hi){ taken++; if(isWe) we++; }
+      if(n>=lo&&n<=monthEnds){ taken++; if(isWe) mine++; }
+      if(n>=lo&&n<=hi&&isWe) we++;
       if(j+1<w.length){
         const gap=w[j+1]-n, short=Math.max(0,FULL_REST-gap);
         s+=short*short*(isWe?COST.weekendRest:COST.rest);
@@ -1874,7 +1888,7 @@ function arrangeDays(span,hist,ahead,prevW){
       }
     }
     const off=taken-share[i], wk=aheadWeekend[i]+we;
-    return s+COST.share*off*off+COST.weekend*wk*wk
+    return s+COST.share*off*off+COST.weekendAgain*mine*mine+COST.weekend*wk*wk
       +COST.lastMonth*(prevW[crew[i].id]||0)*we+COST.total*aheadTotal[i]*taken;
   };
   const dayCost=n=>{
@@ -1883,7 +1897,8 @@ function arrangeDays(span,hist,ahead,prevW){
     if(i<0) return COST.empty;
     const c=crew[i];
     let s=jitter(c.id,key(x.d));
-    if(x.wants&&c.dept&&c.dept!==x.wants) s+=wkend(n)?COST.weekendSide:COST.offBeat;
+    if(x.wants&&c.dept&&c.dept!==x.wants)
+      s+=wkend(n)?COST.weekendSide+COST.weekendEarly*Math.max(0,monthEnds-n):COST.offBeat;
     if(wkend(n)&&leavingSoon(c,x.d)) s+=COST.leaving;
     return s;
   };
@@ -1946,7 +1961,8 @@ function arrangeDays(span,hist,ahead,prevW){
   });
 
   let now=0, bestCost=0, best=open.map(x=>on[x.n]);   // both measured from here
-  const HOT=60000, COLD=60, STEPS=120000;
+  // A small crew leaves few legal arrangements, so it is given a longer look.
+  const HOT=3000000, COLD=500, STEPS=aboard.filter(Boolean).length<9?900000:350000;
   for(let step=0;step<STEPS;step++){
     const heat=HOT*Math.pow(COLD/HOT,step/STEPS);
     const x=any(open), i=any(x.can), was=on[x.n];
@@ -2208,7 +2224,7 @@ function renderWhy(y,m){
     if(c) wd.push({d,c});
   }
   if(wd.length) lines.push(wd.length+' weekend day'+(wd.length===1?'':'s')
-    +' to cover, shared out within each department to whoever has had the fewest.');
+    +' to cover. Nobody takes a second until everyone who can has had one.');
   if(wd.length&&S.settings.lean){
     const runs=[];
     for(let i=1;i<=last;i++){
@@ -2217,16 +2233,27 @@ function renderWhy(y,m){
       runs.push(d.getDate()+(weekendSwapped(d)?' Interior/Deck':' Deck/Interior'));
     }
     if(runs.length) lines.push('Weekend departments alternate — Saturday/Sunday by date: '
-      +runs.join(', ')+'. Weekdays carry the same alternation through.');
+      +runs.join(', ')+'. Weekdays alternate too, as far as equal watches allow.');
   }
+  const cover=[];
+  for(let i=1;i<=last;i++){
+    const d=new Date(y,m,i), c=crewOn(key(d));
+    if(c&&coversWeekend(c,d,w)) cover.push(DOW_LONG[d.getDay()]+' '+i+' ('+c.dept+')');
+  }
+  if(cover.length) lines.push('The other department covers '+cover.join(', ')
+    +', so that nobody takes an extra weekend day while someone else has had fewer.');
   const carried=Object.keys(prev).filter(id=>prev[id]>=2&&crewById(id)).map(id=>crewById(id).name);
   if(carried.length) lines.push(carried.join(', ')+' took two or more weekends last month, '
     +'so they sit further back in the queue this month.');
 
   // doubles this month
-  const dbl=S.crew.filter(c=>w[c.id]>1).map(c=>c.name);
-  if(dbl.length) lines.push(dbl.join(', ')+' took a second weekend, as there were more '
-    +'weekend days than crew to share them.');
+  const dbl=S.crew.filter(c=>w[c.id]>1).map(c=>esc(c.name));
+  const none=S.crew.filter(c=>rostered(c)&&!w[c.id]
+    &&pickable(c,monthStart)&&pickable(c,new Date(y,m,last))).map(c=>esc(c.name));
+  if(dbl.length) lines.push(dbl.join(', ')+' took a second weekend day'
+    +(none.length?', while '+none.join(', ')+' had none. The rest gap, dates aboard and days '
+      +'set by hand decide who can take each one.'
+      :', as there were more weekend days than crew to share them.'));
 
   // leavers
   S.crew.forEach(c=>{
@@ -2238,8 +2265,7 @@ function renderWhy(y,m){
       const d=new Date(y,m,i);
       if(S.assignments[key(d)]===c.id) mine.push(d);
     }
-    if(mine.length) lines.push(esc(c.name)+' leaves '+fmtShort(to)+' — the day before is '
-      +'theirs and the weekend went to the crew staying on: '
+    if(mine.length) lines.push(esc(c.name)+' leaves '+fmtShort(to)+' — their watches before going: '
       +mine.map(d=>DOW_SHORT[d.getDay()].slice(0,3)+' '+d.getDate()).join(', ')+'.');
   });
 
@@ -2401,10 +2427,10 @@ function renderWarnings(y,m){
     +(wrongDay.length===1?'it':'them')+', or tap the day to set it by hand.');
 
   // Weekend days off the swap: built before it, set by hand, or nobody free.
-  const offSide=[];
+  const offSide=[], weekendsHad=monthCounts(y,m).w;
   for(let i=1;i<=last;i++){
     const d=new Date(y,m,i), c=crewOn(key(d));
-    if(c&&wrongSide(c,d)) offSide.push(DOW_LONG[d.getDay()]+' '+fmtShort(d)+' has '+esc(c.name)
+    if(c&&wrongSide(c,d)&&!coversWeekend(c,d,weekendsHad)) offSide.push(DOW_LONG[d.getDay()]+' '+fmtShort(d)+' has '+esc(c.name)
       +' but is '+(weekendWants(d)==='Deck'?'a Deck':'an Interior')+' day'
       +(S.pinned[key(d)]?' (set by hand)':''));
   }
@@ -2735,7 +2761,7 @@ function renderCrew(){
         +sel(i,'rank','Rank',c.rank,RANKS,'Never printed on the rota')
         +dfld(i,'from','Arrives on',c.from,
              'Puts them on the rota from the day after, toggle or not. No watch on the day itself.')
-        +dfld(i,'to','Departs on',c.to,'No watch this day. Takes the day before; the weekend goes to the crew staying.')
+        +dfld(i,'to','Departs on',c.to,'No watch this day. Takes the day before where the rules allow.')
       +'</div>'
       +(open?'<div class="crewfoot">'
         +'<button class="btn ghost" data-arch="'+i+'">Archive</button>'
